@@ -1,0 +1,210 @@
+<App Type="SUBMENU" Category="5" Icon="FOLDER" Name="PS2 Network" Description="Games on the UDPFS server">
+  <Options>
+    <![CDATA[
+      globalThis.XmbUdpfs = {
+        cachePath: `${PATHS.Config}udpfs_games.csv`,
+
+        // Server list from OSDXMB/CFG/udpfs.cfg: host (required), port and list (default: NULD's catalog service).
+        url: function () {
+          const cfg = CfgMan.Get("udpfs.cfg");
+          const host = cfg["host"];
+          if (!host) { return null; }
+          const port = cfg["port"] || "18290";
+          const list = cfg["list"] || "/catalog";
+          return `http://${host}:${port}${list}`;
+        },
+
+        csvFields: function (line) {
+          const out = [];
+          let cur = "", quoted = false;
+          for (let i = 0; i < line.length; i++) {
+            const c = line[i];
+            if (quoted) {
+              if (c === '"') {
+                if (line[i + 1] === '"') { cur += '"'; i++; }
+                else { quoted = false; }
+              }
+              else { cur += c; }
+            }
+            else if (c === '"') { quoted = true; }
+            else if (c === ',') { out.push(cur.trim()); cur = ""; }
+            else { cur += c; }
+          }
+          out.push(cur.trim());
+          return out;
+        },
+
+        // NULD catalog: path<TAB>size<TAB>serial<TAB>hash<TAB>title (GET /catalog, nuld_catalog.py), or PS2-Servers'
+        // games.csv: "ID","Title",MEDIA,"DVD/Path/Game.iso" (RiptOPL path-aware) or ID,Game.iso,MEDIA (legacy flat)
+        parse: function (text) {
+          const games = [];
+          if (typeof text !== "string") { return games; }
+          const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i].trim();
+            if (!line || line[0] === "#") { continue; }
+            let id = "", title = "", media = "", rel = "", size = 0;
+            if (line.indexOf("\t") !== -1) {
+              const t = line.split("\t");
+              if (t.length < 5 || t[0].indexOf("APPS/") === 0) { continue; }
+              rel = t[0]; size = parseInt(t[1]) || 0; id = (t[2] === "-") ? "" : t[2]; title = t[4];
+              media = (rel.toUpperCase().indexOf("CD/") === 0) ? "CD" : "DVD";
+              games.push({ id: id || this.idFromName(rel), title: title, media: media, rel: rel, size: size });
+              continue;
+            }
+            const f = this.csvFields(line);
+            if (f.length >= 4) { id = f[0]; title = f[1]; media = f[2]; rel = f[3]; }
+            else if (f.length === 3) {
+              id = f[0]; media = f[2];
+              rel = `${(media.toUpperCase() === "CD") ? "CD" : "DVD"}/${f[1]}`;
+            }
+            else { continue; }
+            rel = rel.replace(/^\/+/, "");
+            if (!rel || rel.indexOf("..") !== -1) { continue; }
+            games.push({ id: id || this.idFromName(rel), title: title, media: media, rel: rel, size: 0 });
+          }
+          return games;
+        },
+
+        idFromName: function (rel) {   // SLUS_209.46.Title.iso or SLUS-20946 -> SLUS_209.46
+          const name = rel.slice(rel.lastIndexOf("/") + 1);
+          let m = name.match(/^([A-Z]{4})[_-](\d{3})\.(\d{2})/);
+          if (m) { return `${m[1]}_${m[2]}.${m[3]}`; }
+          m = name.match(/([A-Z]{4})[_-](\d{3})(\d{2})/);
+          return m ? `${m[1]}_${m[2]}.${m[3]}` : "";
+        },
+
+        args: function (data) {
+          let args = [`-cwd=${PATHS.Neutrino}`, "-bsd=udpfs", `-dvd=udpfs:${data.rel}`];
+          const extra = GetNeutrinoArgs(data.id ? data.id : false).filter(a =>
+            (a !== "-logo") && (a !== "-qb") && (a.indexOf("-mc0=") !== 0) && (a.indexOf("-mc1=") !== 0));
+          return args.concat(extra);
+        },
+
+        saveLast: function () {
+          const item = DashUI.SelectedItem;
+          const cfg = CfgMan.Get("udpfs.cfg");
+          cfg["last"] = item.Name.replace(/=/g, "");
+          CfgMan.Set("udpfs.cfg", cfg);
+          if (item.GameID) { setHistoryEntry(item.GameID.toUpperCase()); }
+        },
+
+        makeItem: function (g) {
+          const slash = g.rel.lastIndexOf("/");
+          const fname = g.rel.slice(slash + 1);
+          const self = this;
+          const item = {
+            Name: g.title || getGameName(fname),
+            Description: `${g.id || getLocalText(XMBLANG.UNKNOWN)} \u{B7} UDPFS`,
+            Type: "ELF",
+            GameID: g.id,
+            Data: { path: `udpfs:${g.rel.slice(0, slash + 1)}`, fname: fname, rel: g.rel, size: g.size,
+                    fsize: g.size ? formatFileSize(g.size) : "-",
+                    dev: "udpfs", mt: (g.media || "").toLowerCase(), id: g.id }
+          };
+          Object.defineProperty(item, "Icon", {
+            get() {
+              delete this.Icon;
+              this.Icon = "DISC_PS2";
+              const game = this;
+              if (game.GameID) { Tasks.Push(() => getGameArt(game)); }
+              return this.Icon;
+            },
+            enumerable: true,
+            configurable: true
+          });
+          Object.defineProperty(item, "Value", {
+            get() { return { Path: `${PATHS.Neutrino}neutrino.elf`, Args: self.args(this.Data), Code: () => self.saveLast() }; },
+            enumerable: true
+          });
+          return item;
+        },
+
+        placeholder: function (why) {
+          return { Name: why, Description: "X: restart the menu. Server list: CFG/udpfs.cfg", Icon: "RELOAD", Type: "CODE", Value: 1 };
+        },
+
+        build: function (text, why) {
+          const items = this.parse(text).map(g => this.makeItem(g));
+          if (items.length > 1) { items.sort((a, b) => a.Name.localeCompare(b.Name)); }
+          if (items.length === 0) { items.push(this.placeholder(why)); }
+          return items;
+        },
+
+        log: function (msg) {
+          msg = `PS2 Network: ${msg}`;
+          if (typeof xlog === "function") { xlog(msg); } else { console.log(msg); }
+        },
+
+        // The list shown by the folder. The folder has no Init on purpose: OSD-XMB opens a folder with an Init only
+        // once its whole background task queue is idle, so any stuck task (its own art downloads included) left the
+        // folder spinning forever. The folder now opens at once with this list, refreshed in the background.
+        items: [],
+
+        replace: function (items) {
+          const list = this.items;
+          const open = (DashUI.SubMenu && DashUI.SubMenu.Level > -1 &&
+                        DashUI.SubMenu.ItemCollection[DashUI.SubMenu.Level].Items === list);
+          list.length = 0;
+          for (let i = 0; i < items.length; i++) { list.push(items[i]); }
+          if (open) {   // the folder is on screen: keep the cursor inside the new list
+            const max = list.length - 1;
+            if (DashUI.SubMenu.Items.Current > max) { DashUI.SubMenu.Items.Current = max; }
+            if (DashUI.SubMenu.Items.Next > max) { DashUI.SubMenu.Items.Next = max; }
+          }
+        },
+
+        // Runs once as an OSD-XMB task, queued behind OSD-XMB's own network start, so the network is either up or off
+        // by now. Same pattern as OSD-XMB's own art downloads: a plain blocking request with MainMutex released.
+        // Don't poll an asyncGet in a sleep loop here: that version gave a black screen at boot.
+        refresh: function () {
+          if (NetInfo.IP === "-") {
+            if (this.items.length === 1 && this.items[0].Type === "CODE") {
+              this.replace(this.build(null, "Network is off in OSD-XMB"));
+            }
+            return;
+          }
+
+          let text = null;
+          const url = this.url();
+          if (!url) {
+            if (this.items.length === 1 && this.items[0].Type === "CODE") {
+              this.replace(this.build(null, "Set host= in CFG/udpfs.cfg"));
+            }
+            return;
+          }
+          let req = new Request();
+          req.timeout = 3000;
+          req.keepalive = false;
+          req.headers = ["Connection: close"];
+          MainMutex.unlock();
+          try {
+            const res = req.get(url);
+            const okCode = !("status_code" in res) || (res.status_code === 200);
+            if (okCode && (typeof res.text === "string") && (res.text.indexOf("<") === -1)) { text = res.text; }
+          } catch (e) {
+            text = null;
+          } finally {
+            MainMutex.lock();
+            req = null;
+          }
+
+          if (text === null) {
+            if (this.items.length === 1 && this.items[0].Type === "CODE") {
+              this.replace(this.build(null, "Game list server not reachable"));
+            }
+            return;   // keep the saved list
+          }
+          if (this.parse(text).length === 0) { this.replace(this.build(null, "No games on the server")); return; }
+          ftxtWrite(this.cachePath, text);
+          this.replace(this.build(text, ""));
+        }
+      };
+
+      const cached = std.exists(XmbUdpfs.cachePath) ? std.loadFile(XmbUdpfs.cachePath) : null;
+      XmbUdpfs.items = XmbUdpfs.build(cached, "Loading the game list...");
+      Tasks.Push(() => XmbUdpfs.refresh());
+      return XmbUdpfs.items;
+    ]]>
+  </Options>
+</App>
